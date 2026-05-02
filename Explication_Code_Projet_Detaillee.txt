@@ -1,0 +1,437 @@
+================================================================================
+EXPLICATION DETAILLEE DU PROJET — DETECTION DE FRAUDE BANCAIRE (MACHINE LEARNING)
+================================================================================
+
+Version : detaillee, orientee rapport + presentation orale
+Projet : ProjetFraudeBanquaire
+
+
+--------------------------------------------------------------------------------
+1) VISION GLOBALE DU PROJET
+--------------------------------------------------------------------------------
+
+1.1 Pourquoi ce projet existe
+-----------------------------
+Le projet cherche a detecter automatiquement les transactions bancaires suspectes
+en utilisant des modeles de machine learning. L'objectif n'est pas seulement de
+"predire une classe", mais d'aider une equipe metier (risque/fraude) a prioriser
+des alertes selon un compromis clair :
+
+  - detecter un maximum de fraudes (rappel eleve),
+  - tout en limitant les fausses alertes (precision correcte),
+  - avec une logique de cout metier (une fraude non detectee coute plus cher).
+
+Ce type de probleme est critique en banque car :
+  - les volumes de transactions sont enormes,
+  - les analystes humains sont limites en capacite,
+  - les profils de fraude evoluent dans le temps (drift).
+
+
+1.2 Question ML precise
+-----------------------
+Probleme de classification binaire supervisee :
+
+  - Class = 0 : transaction legitime
+  - Class = 1 : transaction frauduleuse
+
+Le modele produit une probabilite de fraude p(y=1). Ensuite, un seuil decisionnel
+est applique (ex: 0.30, 0.45, etc.) pour transformer la probabilite en alerte.
+Ce seuil ne doit pas etre fixe "par habitude" (0.5), mais choisi selon les
+priorites metier et les couts FN/FP.
+
+
+1.3 Nature des donnees
+----------------------
+Dataset utilise : "Credit Card Fraud" (ULB, souvent via Kaggle).
+Fichier attendu : data/creditcard.csv
+
+Variables principales :
+  - Time : ordre temporel des transactions,
+  - Amount : montant de la transaction,
+  - V1 a V28 : variables numeriques anonymisees (issues d'ACP),
+  - Class : cible binaire.
+
+Point central : le jeu est tres desequilibre (classe fraude tres minoritaire).
+Consequence :
+  - une accuracy elevee peut etre trompeuse,
+  - il faut privilegier F1, precision/rappel, PR-AUC, ROC-AUC, cout metier.
+
+
+--------------------------------------------------------------------------------
+2) ARCHITECTURE DU DEPOT ET ROLE DES COMPOSANTS
+--------------------------------------------------------------------------------
+
+2.1 Organisation generale
+-------------------------
+Le projet est structure en notebooks + package src + outputs :
+
+  - notebooks/01_EDA.ipynb
+      Exploration des donnees (distributions, outliers, corrrelations,
+      analyse du desequilibre, lecture des signaux utiles).
+
+  - notebooks/02_Modeling.ipynb
+      Pipeline complet de modelisation : preparation, split, selection
+      eventuelle de variables, apprentissage multi-modeles, evaluation, choix
+      du meilleur, analyses post-modele (seuil, calibration, drift, SHAP).
+
+  - src/
+      Code reutilisable et centralise :
+        * paths.py
+            Parametres globaux simples (RANDOM_STATE, TEST_SIZE, etc.)
+        * config.py
+            Options de strategie (temporal split, couts FN/FP, SHAP, etc.)
+        * feature_engineering.py
+            Construction des features derivees (log1p, rolling causal, ratios)
+        * selection.py
+            Selection de variables par regression logistique L1 sparse
+        * splits.py
+            Decoupage temporel train/test ordonne
+        * ml_utils.py
+            Pipelines (scaler + SMOTE + classifieur), entrainement, metriques
+        * thresholds.py
+            Optimisation / analyse du seuil selon precision-rappel-cout
+        * drift.py
+            Analyse de derive de distribution (ex: KS, PSI)
+        * calibration_plots.py
+            Qualite probabiliste (calibration des probabilites)
+        * shap_utils.py
+            Explicabilite locale/globale (si SHAP active)
+
+  - outputs/
+      Resultats et artefacts :
+        * model_results.csv (table comparative des modeles)
+        * best_model.pkl (modele retenu)
+        * figures (ROC, PR, confusion matrix, calibration, etc.)
+
+
+2.2 Logique de separation "notebook vs src"
+-------------------------------------------
+Cette separation est importante pedagogiquement et techniquement :
+  - notebook = experimentation lisible, narration, visualisation,
+  - src = fonctions stables, reutilisables, testables, maintenables.
+
+Avantage : on peut rejouer l'analyse avec des parametres differents sans
+reecrire toute la logique.
+
+
+--------------------------------------------------------------------------------
+3) PIPELINE DE BOUT EN BOUT (ET POURQUOI CHAQUE ETAPE EXISTE)
+--------------------------------------------------------------------------------
+
+3.1 Chargement et controle initial
+----------------------------------
+Le pipeline commence par charger les donnees, verifier schema, types, et
+presence des colonnes attendues. Cette etape evitera des erreurs silencieuses
+plus tard (colonnes manquantes, target mal interpretee, etc.).
+
+
+3.2 Feature engineering causal
+------------------------------
+Deux exemples majeurs :
+
+  1) log1p(Amount)
+     - reduit l'asymetrie des montants,
+     - stabilise l'echelle numerique,
+     - peut ameliorer l'apprentissage des modeles lineaires et arbres.
+
+  2) rolling mean / ratio causal sur Amount (fenetre ex: 5000)
+     - moyenne mobile des montants passes uniquement,
+     - usage de shift(1) pour exclure la transaction courante,
+     - permet de capter un ecart relatif ("montant anormal vs historique recent")
+       sans fuite d'information du futur.
+
+
+3.3 Split temporel (train = passe, test = futur)
+------------------------------------------------
+Le projet privilegie un split temporel (USE_TEMPORAL_SPLIT=True) plutot qu'un
+split aleatoire classique. Pourquoi c'est mieux ici :
+  - en production, on predit le futur avec le passe,
+  - melanger aleatoirement passe/futur surestime souvent les performances,
+  - le split temporel rapproche l'evaluation de la realite operationnelle.
+
+
+3.4 Selection de variables L1 (optionnelle mais active)
+--------------------------------------------------------
+Une regression logistique L1 est entrainee sur un sous-ensemble pour retenir
+les features les plus informatives (ex: top 25 en valeur absolue des coeffs).
+
+Objectifs :
+  - reduire le bruit,
+  - simplifier l'espace d'entree,
+  - accelerer certains apprentissages,
+  - limiter surapprentissage sur variables peu utiles.
+
+La ponderation class_weight="balanced" aide a ne pas ignorer la classe fraude
+lors de cette etape de selection.
+
+
+3.5 Pipelines de modelisation avec SMOTE
+----------------------------------------
+Le projet integre SMOTE dans des pipelines d'entrainement :
+  - standardisation,
+  - sur-echantillonnage de la classe minoritaire (SMOTE),
+  - apprentissage du classifieur.
+
+Point critique : SMOTE est applique uniquement sur train (via pipeline),
+jamais sur test, pour eviter la fuite d'information.
+
+
+3.6 Entrainement de plusieurs familles de modeles
+--------------------------------------------------
+Le projet compare plusieurs algorithmes :
+  - Regression logistique (baseline interpretable),
+  - Arbre de decision (baseline non lineaire simple),
+  - Random Forest (ensemble robuste tabulaire),
+  - XGBoost ou HistGradientBoosting (boosting performant),
+  - LightGBM (optionnel selon environnement).
+
+Pourquoi comparer :
+  - eviter le biais "un seul modele",
+  - documenter un choix de modele defendable,
+  - mesurer les gains reellement obtenus par famille.
+
+
+3.7 Optimisation hyperparametres (cas RF)
+-----------------------------------------
+Pour Random Forest, une grille est testee (n_estimators, max_depth) avec
+GridSearchCV et scoring F1.
+
+Compromis du projet :
+  - CV pliee reduite (ex: 2 folds) pour tenir les temps de calcul,
+  - sous-echantillon de train pour la grille,
+  - acceptable dans un contexte etudiant, mais perfectible en production.
+
+
+3.8 Evaluation multi-angle
+--------------------------
+Le projet ne se limite pas a une metrique.
+
+Metriques classiques :
+  - F1 : compromis precision/rappel sur classe positive,
+  - ROC-AUC : separabilite globale des scores,
+  - precision et rappel : lecture metier directe.
+
+Metriques orientees fraude :
+  - courbe Precision-Recall (plus informative en classe rare),
+  - matrice de confusion,
+  - cout attendu avec COST_FN / COST_FP.
+
+Ensuite, on classe les modeles (principalement par F1), puis on retient le
+"best model" pour analyses detaillees et export.
+
+
+3.9 Analyses post-modele
+------------------------
+Une fois le meilleur modele choisi :
+  - choix/etude du seuil de decision,
+  - calibration des probabilites,
+  - detection de derive train/test,
+  - explicabilite SHAP (si active).
+
+Cela transforme un simple score ML en systeme decisionnel plus exploitable.
+
+
+--------------------------------------------------------------------------------
+4) MODELES : AVANTAGES, LIMITES, ET CAS D'USAGE
+--------------------------------------------------------------------------------
+
+4.1 Regression logistique
+-------------------------
+Forces :
+  - simple, rapide, interpretable,
+  - bonne baseline de reference.
+Limites :
+  - suppose une separation plutot lineaire,
+  - peut rater des interactions complexes.
+
+
+4.2 Arbre de decision
+---------------------
+Forces :
+  - lisible, regles interpretable,
+  - capte des non-linearites.
+Limites :
+  - instable et sujet au surapprentissage si non contraint.
+
+
+4.3 Random Forest
+-----------------
+Forces :
+  - robuste sur tabulaire,
+  - bonne generalisation par aggregation d'arbres,
+  - souvent bon compromis rappel/precision.
+Limites :
+  - moins interpretable qu'un arbre unique,
+  - cout calcul/memoire superieur aux baselines.
+
+
+4.4 Boosting (XGB / HistGB / LGBM)
+----------------------------------
+Forces :
+  - performances souvent tres elevees sur tabulaire,
+  - capte interactions et non-linearites fines.
+Limites :
+  - plus sensible aux hyperparametres,
+  - interpretablite metier plus difficile sans outils dedies.
+
+
+--------------------------------------------------------------------------------
+5) PARAMETRES CLES ET JUSTIFICATION
+--------------------------------------------------------------------------------
+
+5.1 Parametres de split/reproductibilite
+----------------------------------------
+  - TEST_SIZE=0.2 : standard 80/20, bon compromis train/evaluation.
+  - RANDOM_STATE=42 : reproductibilite des experiences.
+  - USE_TEMPORAL_SPLIT=True : realisme operationnel.
+
+
+5.2 Parametres de selection L1
+------------------------------
+  - L1_MAX_FEATURES=25 : limite la dimension finale.
+  - L1_SAMPLE_ROWS=40000 : compromis vitesse/stabilite.
+  - C=0.1 en L1 : regularisation assez forte pour sparsifier.
+
+
+5.3 Parametres RF (grille)
+--------------------------
+  - n_estimators in {100, 200}
+  - max_depth in {25, None}
+  - scoring='f1'
+
+Sens :
+  - plus d'arbres -> variance reduite mais temps plus long,
+  - profondeur forte -> modele plus expressif, risque surfit.
+
+
+5.4 Parametres cout metier
+--------------------------
+  - COST_FN=10, COST_FP=1
+
+Interpretation :
+  - rater une fraude est considere 10x plus grave qu'une fausse alerte.
+  - pousse generalement vers un seuil plus bas (plus de detection, plus de FP).
+
+
+5.5 Parametres SHAP
+-------------------
+  - SHAP_MAX_BACKGROUND=2000
+  - SHAP_MAX_EXPLAIN=500
+
+Choix pragmatique pour equilibrer qualite d'explication et temps calcul.
+
+
+--------------------------------------------------------------------------------
+6) COMMENT LIRE LES RESULTATS CORRECTEMENT
+--------------------------------------------------------------------------------
+
+6.1 Ne pas surinterpreter l'accuracy
+------------------------------------
+Dans un contexte de classes rares, l'accuracy peut etre elevee meme avec un
+modele inutile pour la fraude. Prioriser F1, rappel, precision, PR-AUC.
+
+
+6.2 Priorite metier = rappel fraude ou precision alerte ?
+---------------------------------------------------------
+Deux strategies possibles :
+  - si objectif principal : ne pas rater de fraude -> augmenter le rappel,
+  - si objectif principal : limiter la charge analyste -> augmenter precision.
+
+Le bon point de fonctionnement depend des ressources equipe et du cout moyen
+d'une fraude non detectee.
+
+
+6.3 Calibration des probabilites
+--------------------------------
+Un modele peut bien classer mais mal calibrer ses probabilites. La calibration
+permet de rendre les scores plus fiables pour la prise de decision au seuil.
+
+
+6.4 Drift et robustesse temporelle
+----------------------------------
+De bonnes metriques sur une coupe test ne garantissent pas la stabilite future.
+Il faut suivre la derive de distribution et les performances dans le temps.
+
+
+--------------------------------------------------------------------------------
+7) FORCES ET LIMITES DU PROJET (EVALUATION CRITIQUE)
+--------------------------------------------------------------------------------
+
+7.1 Points forts
+----------------
+  - pipeline coherent de bout en bout,
+  - gestion explicite du desequilibre (SMOTE + metriques adequates),
+  - evaluation temporelle plus realiste,
+  - prise en compte d'un cout metier,
+  - composant explicabilite et drift deja prevus.
+
+
+7.2 Limites
+-----------
+  - dataset ancien (risque de non-representativite actuelle),
+  - variables anonymisees (interpretation metier limitee),
+  - grille hyperparametres volontairement restreinte,
+  - validation encore perfectible (ex: folds temporels multiples),
+  - couts FN/FP encore "exemple" et non calibrage metier reel.
+
+
+--------------------------------------------------------------------------------
+8) PISTES D'AMELIORATION PRIORISEES
+--------------------------------------------------------------------------------
+
+Priorite 1 (impact eleve, effort modere)
+  - definir les vrais couts metier FN/FP avec l'equipe risque,
+  - refaire optimisation de seuil sur ces couts.
+
+Priorite 2
+  - validation temporelle plus robuste (walk-forward / time series CV),
+  - comparaison de stabilite sur plusieurs fenetres temporelles.
+
+Priorite 3
+  - enrichir la recherche hyperparametres (plus large mais contrainte en temps),
+  - tester calibration explicite (Platt/isotonic) selon modele.
+
+Priorite 4
+  - monitoring post-deploiement :
+      * derive des features,
+      * derive des taux d'alerte,
+      * derive du rappel estime,
+      * alerting quand seuils depasses.
+
+
+--------------------------------------------------------------------------------
+9) SCRIPT ORAL COURT (1-2 MIN)
+--------------------------------------------------------------------------------
+
+"Notre projet vise a detecter la fraude bancaire en classification binaire sur
+un jeu fortement desequilibre. Nous avons construit une pipeline complete :
+feature engineering causal, split temporel train/test, entrainement de plusieurs
+modeles avec gestion du desequilibre via SMOTE, puis comparaison avec des
+metriques adaptees a la classe rare (F1, precision-rappel, ROC-AUC).
+
+Le meilleur modele est selectionne principalement sur F1 puis analyse en detail
+avec matrice de confusion, courbes PR/ROC, calibration, derive et SHAP.
+L'approche est orientee realisme operationnel : on privilegie les performances
+sur le futur (split temporel) et on integre un cout metier FN/FP pour choisir
+un seuil de decision pertinent. Les prochaines ameliorations portent sur une
+validation temporelle multi-fenetres et un calibrage metier plus fin des couts."
+
+
+--------------------------------------------------------------------------------
+10) CONCLUSION
+--------------------------------------------------------------------------------
+
+Ce projet n'est pas seulement une "demo de modele". C'est une base solide de
+systeme de scoring fraude :
+  - techniquement coherent,
+  - pedagogiquement complet,
+  - deja connecte a des contraintes metier reelles.
+
+La valeur principale vient de la combinaison :
+  (donnees + pipeline propre + metriques adaptees + seuil metier + suivi temporel)
+plutot que d'un unique algorithme "magique".
+
+
+================================================================================
+FIN — Explication detaillee ProjetFraudeBanquaire
+================================================================================
